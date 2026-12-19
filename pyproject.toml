@@ -8,9 +8,13 @@ dependencies = [
     "ass>=0.5.4",
     "pysrt>=1.1.2",
     "rich>=13.9.2",
-    "google-generativeai>=0.8.3",
     "pyqt5>=5.15.11",
     "python-vlc>=3.0.21203",
     "typing-extensions>=4.12.2",
+]
+
+[project.optional-dependencies]
+online = [
+    "google-generativeai>=0.8.3",
     "weave>=0.51.22",
 ]

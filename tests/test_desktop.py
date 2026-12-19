@@ -37,6 +37,65 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             player.player.set_pause.assert_called_once_with(1)
             player.player.play.assert_called_once()
 
+    def test_seek_clamps_to_the_video_window(self):
+        player = Mock()
+        player.player.get_time.return_value = 3000
+        player.player.get_length.return_value = 6000
+        for delta, expected in ((-5000, 0), (5000, 6000)):
+            CustomVideoPlayer.seek(player, delta)
+            player.player.set_time.assert_called_with(expected)
+
+    def test_local_caption_save_never_starts_quiz_or_captures_media(self):
+        player = Mock(jp_sub_path="jp.srt", en_sub_path="en.ass")
+        player.player.get_time.return_value = 14000
+        with (
+            patch.object(
+                QFileDialog, "getSaveFileName", return_value=("lines.json", "")
+            ),
+            patch("src.video_player.save_practice") as save,
+            patch("src.video_player.capture") as capture,
+        ):
+            CustomVideoPlayer.export_captions(player)
+            save.assert_called_once_with("lines.json", "jp.srt", "en.ass", 14000)
+            capture.assert_not_called()
+            player.player.set_pause.assert_called_once_with(1)
+            player.player.play.assert_called_once()
+
+    def test_cancelled_export_keeps_paused_video_paused(self):
+        player = Mock()
+        player.player.get_time.return_value = 14000
+        player.player.is_playing.return_value = False
+        with (
+            patch.object(QFileDialog, "getSaveFileName", return_value=("", "")),
+            patch("src.video_player.save_practice") as save,
+        ):
+            CustomVideoPlayer.export_captions(player)
+            save.assert_not_called()
+            player.player.play.assert_not_called()
+
+    def test_missing_online_extra_stops_before_capture(self):
+        player = Mock()
+        player.player.get_time.return_value = 14000
+        with (
+            patch.object(QMessageBox, "question", return_value=QMessageBox.Yes),
+            patch.dict(
+                os.environ,
+                {
+                    "GOOGLE_API_KEY": "fixture",
+                    "WANDB_API_KEY": "fixture",
+                    "QUIZUMI_MODEL": "fixture",
+                },
+                clear=True,
+            ),
+            patch("src.video_player.find_spec", return_value=None),
+            patch("src.video_player.capture") as capture,
+            patch.object(QMessageBox, "warning") as warning,
+        ):
+            CustomVideoPlayer.start_quiz(player)
+            capture.assert_not_called()
+            player.player.play.assert_called_once()
+            self.assertIn("Install the online extra first.", warning.call_args.args[-1])
+
     def test_capture_error_cannot_start_remote_quiz(self):
         player = Mock()
         player.player.get_time.return_value = 17500
@@ -44,9 +103,14 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
             patch.object(QMessageBox, "question", return_value=QMessageBox.Yes),
             patch.dict(
                 os.environ,
-                {"GOOGLE_API_KEY": "fixture", "WANDB_API_KEY": "fixture"},
+                {
+                    "GOOGLE_API_KEY": "fixture",
+                    "WANDB_API_KEY": "fixture",
+                    "QUIZUMI_MODEL": "fixture",
+                },
                 clear=True,
             ),
+            patch("src.video_player.find_spec", return_value=True),
             patch("src.video_player.capture", side_effect=ValueError()),
             patch.object(QMessageBox, "warning") as warning,
             patch("src.run_quiz_agent.run_quiz_agent") as run,

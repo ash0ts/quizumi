@@ -1,3 +1,5 @@
+"""Drive interactive quiz turns independently of Qt and the provider."""
+
 from contextlib import aclosing
 
 

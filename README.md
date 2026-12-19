@@ -1,77 +1,39 @@
 # Quizumi
 
-Quizumi is an intelligent Japanese learning video player that combines video playback with interactive quizzes powered by Google's Gemini AI. It helps users learn Japanese through active engagement with anime, movies, or any Japanese video content.
+Watch a local video, switch between Japanese and English subtitles and save a short exchange to practice in **Nihongo Partner**. Playback and caption export work without an account. The default install leaves out the online quiz SDKs.
 
-## Features
+## From a video to a practice round
 
-- **Intelligent Video Player**
-  - Support for both .srt and .ass subtitle formats
-  - Toggle between Japanese and English subtitles
-  - Frame capture and video segment analysis
-  - Keyboard controls for easy navigation
+1. Install VLC, Python 3.11+ and uv. Run `uv run --frozen quizumi.py` and choose a video, then Japanese and English subtitles. Cancelling any picker exits.
+2. Press **S** after a line. Save a new `.captions.json` file. Playback resumes if it was playing.
+3. In Nihongo Partner, open **Captions**, choose the file and select which kana to hide. Type kana or romaji to restore the missing text. At the end, retry the lines you missed.
 
-- **AI-Powered Quizzes**
-  - Dynamic question generation based on current video context
-  - Multiple question types covering various JLPT levels
-  - Adaptive difficulty based on user performance
-  - Comprehensive feedback and explanations
-  - Progress tracking and concept mastery analysis
+Use **P** to pause, **J** or **E** to toggle a subtitle track, the arrow keys to seek five seconds and **Q** to quit.
 
-## Text-only sample
+### Export without a player
 
-The combined Quizumi and Nihongo Partner sample lives in Nihongo Partner so it can use its actual grading engine. Run `pnpm build:sample` there and open `out/japanese/index.html`. Switch the original dialogue between Japanese, English and off. The sample is silent and has no media, uploads, account or telemetry.
+With only two subtitle tracks you can skip VLC, FFmpeg and the desktop UI. This example selects seconds 2–14.
 
-## Local player
+```sh
+uv run --frozen python -m src.captions japanese.srt english.ass --at-ms 14000 --out scene.captions.json
+```
 
-Install VLC and FFmpeg. Run `uv sync --frozen` and `uv run quizumi.py`. Select your video, Japanese subtitles and English subtitles in that order. Cancelling any picker exits.
+Use UTF-8 SRT or ASS files up to 2 MiB each. Quizumi clips the preceding 12 seconds, ignores ASS comments, strips formatting and pairs each Japanese line with the English line that overlaps it most. It skips unmatched lines and refuses an empty result. Timing can pair the wrong speakers. Review the hints before practicing.
 
-Playback needs no agent credentials. For optional online quizzes configure `GOOGLE_API_KEY` and `WANDB_API_KEY` locally. Only approve a quiz for material you can share. Approving sends up to the last 12 seconds of video and audio, one frame and the matching subtitles for analysis and enables tracing. Captures use a fresh temporary directory for each quiz.
+The `quizumi.captions.v1` file contains only a format tag and ordered cues with relative `startMs`, `endMs`, `ja` and `en`. It contains no media or source paths. Limits are 32 cues per track, 240 UTF-16 units per text field and 64 KiB per export. Existing files are never overwritten. Keep exported dialogue private unless you have permission to share it.
 
-You can cancel while media is being prepared. Each file gets up to 60 seconds of processing checks after upload. An upload already in progress may finish before cancellation takes effect. After a quiz ends, fails or is cancelled, Quizumi requests deletion of every upload the provider acknowledged. If the service never returns a file reference, Quizumi cannot request its deletion. A deletion request cannot guarantee erasure or remove traces.
+## Optional online quiz
 
-Run `uv run --frozen python -m unittest discover -s tests` to exercise real offscreen Qt dialogs, generated FFmpeg fixtures, both subtitle parsers, declined consent, processing timeouts, partial upload cleanup, cancellation and the quiz session. These tests use a stand-in for the VLC control interface and never contact a provider. FFmpeg must include libx264. The real media player requires a local VLC installation.
+**K** requests an online quiz. This experimental path requires FFmpeg, the legacy Google Generative AI SDK, Weave and a compatible model on your account. The SDK is deprecated. Set `GOOGLE_API_KEY`, `WANDB_API_KEY` and `QUIZUMI_MODEL` locally and start with `uv run --frozen --extra online quizumi.py`. Provider availability and model support are unverified.
 
-The exported text exercise is the public sharing surface. Keep the desktop player, original clips and traced sessions private. Removing old files from the current Git index does not erase prior commits.
+Only approve a quiz for material you may share. Approval sends up to 12 seconds of video and audio, a frame and matching subtitles to Gemini and enables Weave tracing. The model proposes questions, choices and explanations. Quizumi checks each answer locally against the original key. A model can supply a wrong key or explanation.
 
-## Controls
+Captures use a temporary directory. You can cancel during preparation. Each file gets up to 60 seconds of processing checks after upload. An upload already in progress may finish before cancellation takes effect. Quizumi requests deletion of each acknowledged upload after completion, failure or cancellation. An unacknowledged upload cannot be deleted by this client. A request does not guarantee erasure or remove traces.
 
-- `p` - Play/pause video
-- `j` - Toggle Japanese subtitles
-- `e` - Toggle English subtitles
-- `k` - Start quiz for current segment
-- `←/→` - Seek backward/forward 5 seconds
-- `q` - Quit player
+## Verification and sharing
 
-## How It Works
+Run `uv run --frozen python -m unittest discover -s tests`. The suite uses offscreen Qt, generated subtitles, synthetic FFmpeg media, a VLC stand-in and simulated provider responses. The FFmpeg fixtures require ffprobe and libx264. The tests make no live provider calls. The default dependency list in `requirements.txt` is generated from `uv.lock`.
 
-1. **Video Processing**
-   - The player captures media for a confirmed online quiz
-   - Subtitles are synchronized and extracted for the current segment
-   - Media is processed for AI analysis
+For a public example, run `pnpm build:sample` in Nihongo Partner and open `out/japanese/index.html`. That silent exercise uses original dialogue and the workbench grader. Keep private material, captures and traces out of public releases. Removing any old files from the working tree does not erase earlier commits.
 
-2. **Quiz Generation**
-   - The Gemini AI analyzes video context, subtitles, and frames
-   - Questions are generated based on JLPT levels and learning concepts
-   - Adaptive difficulty adjusts to user performance
-
-3. **Learning Analysis**
-   - Performance tracking across multiple concepts
-   - Difficulty adjustment based on success rate
-   - Targeted feedback for improvement
-
-## Requirements
-
-- Python 3.11+
-- VLC Media Player
-- FFmpeg
-- Google Gemini API key
-- PyQt5
-- Additional dependencies listed in requirements.txt
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
+See [LICENSE](LICENSE) for the project terms. These terms do not grant rights to video or subtitles you supply.

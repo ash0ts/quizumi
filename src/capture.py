@@ -1,54 +1,17 @@
 """Build a bounded, synchronized quiz input using local files only."""
 
-import re
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import ass
-import pysrt
+from .captions import WINDOW_MS, subtitles, write_window
 
-WINDOW_MS = 12_000
-
-
-def subtitles(source: Path):
-    if source.suffix.lower() == ".srt":
-        for cue in pysrt.open(str(source), encoding="utf-8-sig"):
-            yield cue.start.ordinal, cue.end.ordinal, cue.text
-    elif source.suffix.lower() == ".ass":
-        with source.open(encoding="utf-8-sig") as file:
-            for cue in ass.parse(file).events:
-                if isinstance(cue, ass.Dialogue):
-                    text = re.sub(r"\{[^}]*\}", "", cue.text)
-                    yield (
-                        round(cue.start.total_seconds() * 1000),
-                        round(cue.end.total_seconds() * 1000),
-                        text.replace(r"\N", "\n").replace(r"\n", "\n"),
-                    )
-    else:
-        raise ValueError("Choose an SRT or ASS subtitle file.")
-
-
-def write_window(source, output, start, stop):
-    selected = pysrt.SubRipFile()
-    for begin, end, text in subtitles(Path(source)):
-        begin, end = max(begin, start), min(end, stop)
-        if begin < end and text.strip():
-            selected.append(
-                pysrt.SubRipItem(
-                    index=len(selected) + 1,
-                    start=pysrt.SubRipTime.from_ordinal(begin - start),
-                    end=pysrt.SubRipTime.from_ordinal(end - start),
-                    text=text.strip(),
-                )
-            )
-    if not selected:
-        raise ValueError("No subtitles overlap the selected clip in both languages.")
-    selected.save(str(output), encoding="utf-8")
+__all__ = ["capture", "ffmpeg", "subtitles", "write_window"]
 
 
 def ffmpeg(*args):
+    """Run an unattended local media operation with a deadline."""
     subprocess.run(
         ["ffmpeg", "-nostdin", "-loglevel", "error", *map(str, args)],
         capture_output=True,

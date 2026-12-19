@@ -1,16 +1,19 @@
+"""On-demand quiz generation, original answer keys and in-memory review history."""
+
+import asyncio
 import enum
 import json
-import re
+import os
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 
-import weave
-from google import generativeai as genai
-from google.generativeai.client import get_default_file_client
+import weave  # type: ignore[import-untyped]
+from google import generativeai as genai  # type: ignore[import-untyped]
 from typing_extensions import TypedDict
 
+from src.captions import subtitles
 from src.remote_media import prepared_media
 
 
@@ -22,6 +25,21 @@ class QuizContext:
     jp_text: str
     frame: genai.types.File | None = None
     video: genai.types.File | None = None
+
+    def content(self, template: str, **values):
+        """Build a text prompt with exactly the media attached to this quiz."""
+        media: dict[str, genai.types.File] = {}
+        if self.frame:
+            media["Static Frame"] = self.frame
+        if self.video:
+            media["Video Segment"] = self.video
+        text = template.format(
+            en_text=self.en_text,
+            jp_text=self.jp_text,
+            media_types=", ".join(media) or "Text Only",
+            **values,
+        )
+        return [text, *media.values()]
 
     @classmethod
     def from_files(
@@ -47,23 +65,16 @@ class QuizContext:
 
     @staticmethod
     def _parse_srt_file(srt_path: str) -> str:
-        """Parse SRT file and return text content with timestamps preserved"""
-        with open(srt_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        def stamp(ms):
+            seconds, millis = divmod(ms, 1000)
+            minutes, seconds = divmod(seconds, 60)
+            hours, minutes = divmod(minutes, 60)
+            return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
 
-        # Split into subtitle blocks
-        blocks = re.split(r"\n\n+", content.strip())
-
-        # Extract text content from each block with timestamps
-        texts = []
-        for block in blocks:
-            lines = block.split("\n")
-            if len(lines) >= 3:  # Valid subtitle block should have at least 3 lines
-                timestamp = lines[1]  # Format: 00:00:03,021 --> 00:00:04,523
-                text = " ".join(lines[2:]).strip()
-                texts.append(f"[{timestamp}] {text}")
-
-        return " ".join(texts)
+        return " ".join(
+            f"[{stamp(start)} --> {stamp(stop)}] {' '.join(text.splitlines())}"
+            for start, stop, text in subtitles(Path(srt_path))
+        )
 
 
 # Define enums for structured choices
@@ -76,6 +87,8 @@ class ModelLabel(enum.StrEnum):
 
 
 class QuestionType(ModelLabel):
+    """Supported quiz formats grouped by language skill."""
+
     # Reading (文字・語彙・文法)
     KANJI_READING = "KANJI_READING"  # Kanji reading questions
     VOCABULARY = "VOCABULARY"  # Vocabulary usage and meaning
@@ -106,6 +119,8 @@ class QuestionType(ModelLabel):
 
 
 class Difficulty(ModelLabel):
+    """Prompt hints within each JLPT band, with no proficiency certification."""
+
     # N5 (Beginner)
     N5_BASIC = "N5-1"  # Complete beginner
     N5_INTERMEDIATE = "N5-2"  # Early beginner
@@ -133,6 +148,8 @@ class Difficulty(ModelLabel):
 
 
 class Concept(ModelLabel):
+    """Closed vocabulary for review topics."""
+
     # Core Language Elements
     KANA = "Hiragana and Katakana Usage"
     BASIC_KANJI = "Basic Kanji (JLPT N5-N4)"
@@ -168,11 +185,15 @@ class Concept(ModelLabel):
 
 # Define TypedDict classes for structured responses
 class QuestionTypeResponse(TypedDict):
+    """One proposed exercise format and its rationale."""
+
     question_type: QuestionType
     reasoning: str
 
 
 class QuestionChoice(ModelLabel):
+    """The letters correspond to the visible order of the four options."""
+
     A = "A"
     B = "B"
     C = "C"
@@ -180,30 +201,23 @@ class QuestionChoice(ModelLabel):
 
 
 class QuestionData(TypedDict):
+    """Question text before the answer choices are generated."""
+
     question: str
 
 
 class QuestionOptions(TypedDict):
+    """Immutable grading inputs for a single displayed question."""
+
     choices: list[str]
     correct_answer: QuestionChoice
     explanation: str
-
-
-class EvaluationResponse(TypedDict):
-    is_correct: bool
-    reasoning: str
-
-
-class ContinueResponse(TypedDict):
-    continue_quiz: bool
-    reasoning: str
 
 
 @dataclass
 class QuizMemory:
     """Represents a single question-answer interaction"""
 
-    timestamp: datetime
     question_type: QuestionType
     question_data: QuestionData
     question_options: QuestionOptions
@@ -211,7 +225,11 @@ class QuizMemory:
     is_correct: bool
     feedback: str
     concepts_covered: list[Concept]
-    concepts_to_review: list[Concept]
+
+    @property
+    def concepts_to_review(self):
+        """Only failed questions contribute topics to review."""
+        return [] if self.is_correct else self.concepts_covered
 
 
 class AgentAction(ModelLabel):
@@ -237,13 +255,6 @@ class ConceptSelectionResponse(TypedDict):
     reasoning: str
 
 
-class ConceptReviewResponse(TypedDict):
-    """Response type for concept review determination"""
-
-    concepts_to_review: list[Concept]
-    reasoning: str
-
-
 class GoalAdjustmentResponse(TypedDict):
     """Response type for goal adjustment"""
 
@@ -258,52 +269,51 @@ class DifficultyAdjustmentResponse(TypedDict):
     reasoning: str
 
 
-# TODO: Add long term memory that can be exported and imported to remember previous sessions
-# TODO: Add chat history and use memory to prevent repeat questions
-# TODO: Improve tool prompts so it is used effectively
 class QuizAgent(weave.Model):
-    model: genai.GenerativeModel = None
+    """Generate exercises and retain the answer key for local scoring."""
+
+    model: genai.GenerativeModel
     current_score: int = 0
     questions_asked: int = 0
-    memory: list[QuizMemory] = field(default_factory=list)
+    memory: list[QuizMemory]
     current_goal: str = "Assess initial student level"
-    current_difficulty: Difficulty = field(default=Difficulty.N5_BASIC)
-    available_actions: dict[AgentAction, str] = field(
-        default_factory=lambda: {
-            AgentAction.ASK_QUESTION: "generate_question",
-            AgentAction.ADJUST_DIFFICULTY: "modify_difficulty",
-            AgentAction.ADJUST_GOAL: "adjust_goal",
-            AgentAction.CONCLUDE_SESSION: "should_continue",
-        }
-    )
+    current_difficulty: Difficulty = Difficulty.N5_BASIC
 
     def __init__(
         self, api_key: str, initial_difficulty: Difficulty = Difficulty.N5_BASIC
     ):
-        super().__init__()
-
         genai.configure(api_key=api_key)
-        object.__setattr__(self, "model", genai.GenerativeModel("gemini-1.5-pro"))
-        object.__setattr__(self, "current_score", 0)
-        object.__setattr__(self, "questions_asked", 0)
-        object.__setattr__(self, "memory", [])
-        object.__setattr__(self, "current_goal", "Assess initial student level")
-        object.__setattr__(self, "current_difficulty", initial_difficulty)
-        object.__setattr__(
-            self,
-            "available_actions",
-            {
-                AgentAction.ASK_QUESTION: "generate_question",
-                AgentAction.ADJUST_DIFFICULTY: "modify_difficulty",
-                AgentAction.ADJUST_GOAL: "adjust_goal",
-                AgentAction.CONCLUDE_SESSION: "should_continue",
-            },
+        # Weave derives constructor parameters from these Pydantic fields at runtime.
+        super().__init__(  # type: ignore[call-arg]
+            model=genai.GenerativeModel(os.environ["QUIZUMI_MODEL"].strip()),
+            memory=[],
+            current_difficulty=initial_difficulty,
         )
+
+    async def _generate(self, content, schema):
+        """One bounded structured response for each model decision."""
+        async with asyncio.timeout(45):
+            response = await self.model.generate_content_async(
+                content,
+                generation_config=genai.GenerationConfig(
+                    response_mime_type="application/json",
+                    response_schema=schema,
+                    max_output_tokens=2048,
+                ),
+                request_options={"timeout": 40, "retry": None},
+            )
+        raw = response.candidates[0].content.parts[0].text
+        if len(raw) > 16_384:
+            raise ValueError("Quiz response exceeds the text limit.")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise TypeError("Quiz response must be an object.")
+        return data
 
     @weave.op
     async def determine_question_type(self, context: QuizContext) -> QuestionType:
         """Determines best question type based on available media and learning history"""
-        prompt = """Given the following Japanese language learning context and history, determine the most effective question type and concepts to focus on.
+        prompt = """Choose a Japanese question type for this context and learner.
 
 Context:
 - English Text: {en_text}
@@ -330,7 +340,7 @@ Select the most appropriate question type and relevant concepts to test.
 Return a JSON response:
 {{
     "question_type": "QUESTION_TYPE_ENUM",
-    "reasoning": "Detailed explanation of why this question type was chosen, considering the current difficulty level and learning goal."
+    "reasoning": "Explain the fit to the current difficulty and goal."
 }}"""
 
         # Format question types as a list
@@ -341,38 +351,18 @@ Return a JSON response:
         # Format learning history
         history_text = self._format_learning_history()
 
-        media_types = []
-        if context.frame:
-            media_types.append("Static Frame")
-        if context.video:
-            media_types.append("Video Segment")
-
-        content = [
-            prompt.format(
-                en_text=context.en_text,
-                jp_text=context.jp_text,
-                media_types=", ".join(media_types) if media_types else "Text Only",
-                difficulty=self.current_difficulty.value,
-                goal=self.current_goal,
-                learning_history=history_text,
-                question_types=question_types_text,
-            )
-        ]
-
-        if context.frame:
-            content.append(context.frame)
-        if context.video:
-            content.append(context.video)
-
-        response = await self.model.generate_content_async(
-            content,
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=QuestionTypeResponse,
-            ),
+        content = context.content(
+            prompt,
+            difficulty=self.current_difficulty.value,
+            goal=self.current_goal,
+            learning_history=history_text,
+            question_types=question_types_text,
         )
-        response_text = response.candidates[0].content.parts[0].text
-        response_data: QuestionTypeResponse = json.loads(response_text)
+
+        response_data: QuestionTypeResponse = await self._generate(
+            content,
+            QuestionTypeResponse,
+        )
         return QuestionType(response_data["question_type"])
 
     def _format_learning_history(self) -> str:
@@ -381,13 +371,8 @@ Return a JSON response:
             return "No previous questions asked."
 
         history = []
-        # Get last 5 items without using slice
-        start_idx = max(0, len(self.memory) - 5)
-        memory_len = len(self.memory)
-
-        for i in range(start_idx, memory_len):
-            mem = self.memory[i]
-            history.append(f"""Question {i - start_idx + 1}:
+        for i, mem in enumerate(self.memory[-5:], 1):
+            history.append(f"""Question {i}:
 - Type: {mem.question_type}
 - Question: {mem.question_data["question"]}
 - Question Options: {mem.question_options["choices"]}
@@ -405,7 +390,7 @@ Return a JSON response:
         self, context: QuizContext, question_type: QuestionType
     ) -> list[Concept]:
         """Determines appropriate concepts to test based on question type and learning history"""
-        prompt = """Given the following Japanese language learning context and question type, determine the most appropriate concepts to focus on.
+        prompt = """Choose topics for this Japanese question type and learner.
 
 Context:
 - English Text: {en_text}
@@ -431,45 +416,25 @@ Consider:
 Return a JSON response with 2-3 related concepts:
 {{
     "concepts": ["CONCEPT_ENUM1", "CONCEPT_ENUM2", "CONCEPT_ENUM3"],
-    "reasoning": "Explanation of why these concepts were chosen, considering difficulty level and learning goal."
+    "reasoning": "Explain the fit to the current difficulty and goal."
 }}"""
 
         # Format concepts as a list
         concepts_text = "\n".join([f"- {c.name}: {c.value}" for c in Concept])
 
-        media_types = []
-        if context.frame:
-            media_types.append("Static Frame")
-        if context.video:
-            media_types.append("Video Segment")
-
-        content = [
-            prompt.format(
-                en_text=context.en_text,
-                jp_text=context.jp_text,
-                question_type=question_type,
-                media_types=", ".join(media_types) if media_types else "Text Only",
-                difficulty=self.current_difficulty.value,
-                goal=self.current_goal,
-                learning_history=self._format_learning_history(),
-                concepts=concepts_text,
-            )
-        ]
-
-        if context.frame:
-            content.append(context.frame)
-        if context.video:
-            content.append(context.video)
-
-        response = await self.model.generate_content_async(
-            content,
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=ConceptSelectionResponse,
-            ),
+        content = context.content(
+            prompt,
+            question_type=question_type,
+            difficulty=self.current_difficulty.value,
+            goal=self.current_goal,
+            learning_history=self._format_learning_history(),
+            concepts=concepts_text,
         )
-        response_text = response.candidates[0].content.parts[0].text
-        response_data: ConceptSelectionResponse = json.loads(response_text)
+
+        response_data: ConceptSelectionResponse = await self._generate(
+            content,
+            ConceptSelectionResponse,
+        )
 
         # Default to basic concepts if none provided or invalid
         default_concepts = [Concept.KANA, Concept.ESSENTIAL_VOCAB, Concept.PARTICLES]
@@ -483,7 +448,7 @@ Return a JSON response with 2-3 related concepts:
         self, context: QuizContext, question_type: QuestionType, concepts: list[Concept]
     ) -> QuestionData:
         """Generates question using all available media and learning history"""
-        prompt = """Generate a short focused Japanese language question based on the following context and history.
+        prompt = """Write one short Japanese question using this context and history.
 
 Learning Context:
 - English: {en_text}
@@ -509,205 +474,62 @@ Return a JSON response:
         # Format learning history
         history_text = self._format_learning_history()
 
-        media_types = []
-        if context.frame:
-            media_types.append("Static Frame")
-        if context.video:
-            media_types.append("Video Segment")
-
-        content = [
-            prompt.format(
-                en_text=context.en_text,
-                jp_text=context.jp_text,
-                q_type=question_type,
-                concepts=", ".join(concepts),
-                difficulty=self.current_difficulty.value,
-                media_types=", ".join(media_types) if media_types else "Text Only",
-                learning_history=history_text,
-            )
-        ]
-
-        if context.frame:
-            content.append(context.frame)
-        if context.video:
-            content.append(context.video)
-
-        response = await self.model.generate_content_async(
-            content,
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json", response_schema=QuestionData
-            ),
+        content = context.content(
+            prompt,
+            q_type=question_type,
+            concepts=", ".join(concepts),
+            difficulty=self.current_difficulty.value,
+            learning_history=history_text,
         )
-        response_text = response.candidates[0].content.parts[0].text
-        response_data: QuestionData = json.loads(response_text)
+
+        response_data: QuestionData = await self._generate(
+            content,
+            QuestionData,
+        )
+        question = response_data.get("question")
+        if (
+            not isinstance(question, str)
+            or not question.strip()
+            or len(question) > 1000
+        ):
+            raise ValueError("Expected a short question.")
         return response_data
 
-    @weave.op
-    async def evaluate_answer(
+    def evaluate_answer(
         self,
         user_answer: str,
         question_data: QuestionData,
         question_options: QuestionOptions,
         question_type: QuestionType,
         concepts: list[Concept],
-        context: QuizContext,
     ) -> tuple[bool, str]:
-        """Evaluate user's answer and provide feedback"""
-        prompt = """Provide detailed feedback on the student's Japanese language quiz response.
-
-Question Context:
-Question: {question}
-Expected Answer: {correct}
-Student Response: {student}
-Current JLPT Level: {difficulty}
-Current Learning Goal: {goal}
-Target Concepts: {concepts}
-
-Provide:
-1. Correctness assessment
-2. Detailed explanation why the answer is correct/incorrect
-3. Feedback specifically addressing:
-   - Target concepts: {concepts}
-   - Current difficulty level expectations
-   - Progress toward learning goal
-4. Common misconceptions if relevant
-5. Study tips for improvement focused on these concepts
-
-Return a JSON response:
-{{
-    "is_correct": boolean,
-    "reasoning": "Detailed, constructive feedback with examples"
-}}"""
-
-        content = [
-            prompt.format(
-                question=question_data["question"],
-                correct=question_options["correct_answer"],
-                student=user_answer,
-                difficulty=self.current_difficulty.value,
-                goal=self.current_goal,
-                concepts=", ".join(concepts),
-            )
-        ]
-
-        if context.frame:
-            content.append(context.frame)
-        if context.video:
-            content.append(context.video)
-
-        response = await self.model.generate_content_async(
-            content,
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=EvaluationResponse,
-            ),
-        )
-        response_text = response.candidates[0].content.parts[0].text
-        result: EvaluationResponse = json.loads(response_text)
-
-        # Update score
-        if result["is_correct"]:
-            self.current_score += 1
-
+        """Score the displayed options against the original key, once, on this device."""
+        selected = QuestionChoice(user_answer)
+        key = question_options["correct_answer"]
+        correct = selected == key
+        answer = question_options["choices"][list(QuestionChoice).index(key)]
+        feedback = f"{key.value} · {answer}. {question_options['explanation']}"
         self.questions_asked += 1
-
-        # Determine concepts to review if answer is incorrect
-        concepts_to_review = []
-        if not result["is_correct"]:
-            concepts_to_review = await self.determine_concepts_to_review(
-                question_data,
-                question_options,
-                user_answer,
-                result["is_correct"],
-                result["reasoning"],
+        self.current_score += int(correct)
+        self.memory.append(
+            QuizMemory(
+                question_type=question_type,
+                question_data=question_data,
+                question_options=question_options,
+                user_answer=user_answer,
+                is_correct=correct,
+                feedback=feedback,
+                concepts_covered=concepts,
             )
-
-        # Store the interaction in memory
-        memory_entry = QuizMemory(
-            timestamp=datetime.now(UTC),
-            question_type=question_type,
-            question_data=question_data,
-            question_options=question_options,
-            user_answer=user_answer,
-            is_correct=result["is_correct"],
-            feedback=result["reasoning"],
-            concepts_covered=concepts,
-            concepts_to_review=concepts_to_review,
         )
-        self.memory.append(memory_entry)
-
-        return result["is_correct"], result["reasoning"]
-
-    @weave.op
-    async def should_continue(self) -> bool:
-        prompt = """Evaluate the student's Japanese language learning progress and recommend next steps.
-
-Current Status:
-- Learning Goal: {goal}
-- Difficulty Level: {difficulty}
-
-Complete Learning History:
-{detailed_history}
-
-Summary Statistics:
-- Total Questions: {num_questions}
-- Correct Answers: {score}
-- Recent Performance: {recent_performance}
-- Most Challenging Concepts: {challenging_concepts}
-
-Analysis Criteria:
-1. Progress toward current learning goal
-2. Mastery at current difficulty level
-3. Error Patterns
-4. Engagement Level
-5. Readiness for difficulty adjustment
-
-Return a JSON response:
-{{
-    "continue_quiz": boolean,
-    "reasoning": "Detailed pedagogical justification for continuing or ending, considering current goal and difficulty level"
-}}
-"""
-        # Calculate recent performance and challenging concepts
-        recent_correct = sum(1 for m in self.memory[-5:] if m.is_correct)
-        recent_performance = (
-            f"{recent_correct}/{min(5, len(self.memory))} recent questions correct"
-        )
-
-        # Identify challenging concepts
-        concept_counts: dict[Concept, int] = {}
-        for mem in self.memory:
-            if not mem.is_correct:
-                for concept in mem.concepts_to_review:
-                    concept_counts[concept] = concept_counts.get(concept, 0) + 1
-        challenging_concepts = sorted(
-            concept_counts.items(), key=lambda x: x[1], reverse=True
-        )[:3]
-
-        response = await self.model.generate_content_async(
-            prompt.format(
-                goal=self.current_goal,
-                difficulty=self.current_difficulty.value,
-                detailed_history=self._format_learning_history(),
-                num_questions=self.questions_asked,
-                score=self.current_score,
-                recent_performance=recent_performance,
-                challenging_concepts=challenging_concepts,
-            ),
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json", response_schema=ContinueResponse
-            ),
-        )
-        response_text = response.candidates[0].content.parts[0].text
-        result: ContinueResponse = json.loads(response_text)
-        return result["continue_quiz"]
+        return correct, feedback
 
     # Keep asend()/aclose() on the native generator. Individual agent operations remain traced.
     async def run_quiz_session(self, context: QuizContext):
         """Main agent loop - observe, think, act"""
         while True:
             # THINK - Determine next action
-            next_action = await self._decide_next_action(context)
+            next_action = await self._decide_next_action()
 
             # ACT - Execute chosen action
             if next_action == AgentAction.ASK_QUESTION:
@@ -731,13 +553,12 @@ Return a JSON response:
                 user_answer = yield ("wait_for_answer", full_question, question_type)
 
                 # Process user's answer
-                is_correct, feedback = await self.evaluate_answer(
+                is_correct, feedback = self.evaluate_answer(
                     user_answer,
                     question_data,
                     question_options,
                     question_type,
                     concepts,
-                    context,
                 )
                 yield ("show_feedback", is_correct, feedback)
 
@@ -750,13 +571,11 @@ Return a JSON response:
                 yield ("adjust_goal", new_goal)
 
             elif next_action == AgentAction.CONCLUDE_SESSION:
-                should_continue = await self.should_continue()
-                if not should_continue:
-                    yield ("conclude_session", None)
-                    return
+                yield ("conclude_session", None)
+                return
 
     @weave.op
-    async def _decide_next_action(self, context: QuizContext) -> AgentAction:
+    async def _decide_next_action(self) -> AgentAction:
         """Agent decides what action to take next using structured output"""
         prompt = """As a Japanese language tutor, decide the next best action.
 
@@ -795,7 +614,7 @@ Return a JSON response:
         else:
             success_rate = 0
 
-        response = await self.model.generate_content_async(
+        result: ActionResponse = await self._generate(
             prompt.format(
                 goal=self.current_goal,
                 difficulty=self.current_difficulty.value,
@@ -804,18 +623,14 @@ Return a JSON response:
                 success_rate=round(success_rate, 1),
                 history=self._format_learning_history(),
             ),
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json", response_schema=ActionResponse
-            ),
+            ActionResponse,
         )
-        response_text = response.candidates[0].content.parts[0].text
-        result: ActionResponse = json.loads(response_text)
         return AgentAction(result["action"])
 
     @weave.op
     async def _modify_difficulty(self) -> Difficulty:
         """Adjust difficulty based on performance and learning progression using LLM analysis"""
-        prompt = """Analyze the student's Japanese language learning performance and determine appropriate difficulty adjustment.
+        prompt = """Choose a difficulty level using recent performance.
 
 Current Status:
 - Current Difficulty: {difficulty}
@@ -846,15 +661,9 @@ Return a JSON response:
     "reasoning": "Detailed explanation of why this difficulty level is appropriate"
 }}"""
 
-        # Calculate performance metrics
-        recent_correct = 0
-        total_recent = min(5, len(self.memory))
-        memory_len = len(self.memory)
-        start_idx = max(0, memory_len - 5)
-
-        for i in range(start_idx, memory_len):
-            if self.memory[i].is_correct:
-                recent_correct += 1
+        recent = self.memory[-5:]
+        total_recent = len(recent)
+        recent_correct = sum(item.is_correct for item in recent)
 
         recent_rate = (recent_correct / total_recent) if total_recent > 0 else 0
         overall_rate = (
@@ -866,24 +675,21 @@ Return a JSON response:
         # Format difficulty levels as a list with descriptions
         difficulty_levels = "\n".join([f"- {d.name}: {d.value}" for d in Difficulty])
 
-        response = await self.model.generate_content_async(
+        result: DifficultyAdjustmentResponse = await self._generate(
             prompt.format(
                 difficulty=self.current_difficulty.value,
                 total_questions=self.questions_asked,
                 overall_rate=round(overall_rate * 100, 1),
-                recent_performance=f"{recent_correct}/{total_recent} recent questions correct ({round(recent_rate * 100, 1)}%)",
+                recent_performance=(
+                    f"{recent_correct}/{total_recent} recent questions correct "
+                    f"({recent_rate:.1%})"
+                ),
                 goal=self.current_goal,
                 history=self._format_learning_history(),
                 difficulty_levels=difficulty_levels,
             ),
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=DifficultyAdjustmentResponse,
-            ),
+            DifficultyAdjustmentResponse,
         )
-
-        response_text = response.candidates[0].content.parts[0].text
-        result: DifficultyAdjustmentResponse = json.loads(response_text)
 
         # Update the agent's current difficulty
         try:
@@ -896,7 +702,7 @@ Return a JSON response:
     @weave.op
     async def _adjust_goal(self) -> str:
         """Determine and set a new learning goal based on performance analysis"""
-        prompt = """Analyze the student's learning progress and determine the most appropriate learning goal.
+        prompt = """Choose a goal using recent progress.
 
 Current Status:
 - Current Goal: {current_goal}
@@ -927,7 +733,7 @@ Return a JSON response:
         else:
             success_rate = 0
 
-        response = await self.model.generate_content_async(
+        result: GoalAdjustmentResponse = await self._generate(
             prompt.format(
                 current_goal=self.current_goal,
                 difficulty=self.current_difficulty.value,
@@ -936,14 +742,8 @@ Return a JSON response:
                 success_rate=round(success_rate, 1),
                 history=self._format_learning_history(),
             ),
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=GoalAdjustmentResponse,
-            ),
+            GoalAdjustmentResponse,
         )
-
-        response_text = response.candidates[0].content.parts[0].text
-        result: GoalAdjustmentResponse = json.loads(response_text)
 
         # Update the agent's goal
         object.__setattr__(self, "current_goal", result["new_goal"])
@@ -981,42 +781,24 @@ Return a JSON response:
     "explanation": "Clear explanation of why the correct answer is right and common misconceptions"
 }}"""
 
-        media_types = []
-        if context.frame:
-            media_types.append("Static Frame")
-        if context.video:
-            media_types.append("Video Segment")
-
-        content = [
-            prompt.format(
-                question=question,
-                q_type=question_type,
-                concepts=", ".join(concepts),
-                en_text=context.en_text,
-                jp_text=context.jp_text,
-                media_types=", ".join(media_types) if media_types else "Text Only",
-            )
-        ]
-
-        if context.frame:
-            content.append(context.frame)
-        if context.video:
-            content.append(context.video)
-
-        response = await self.model.generate_content_async(
-            content,
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json", response_schema=QuestionOptions
-            ),
+        content = context.content(
+            prompt,
+            question=question,
+            q_type=question_type,
+            concepts=", ".join(concepts),
         )
-        response_text = response.candidates[0].content.parts[0].text
-        question_options: QuestionOptions = json.loads(response_text)
+
+        question_options: QuestionOptions = await self._generate(
+            content,
+            QuestionOptions,
+        )
         choices = question_options["choices"]
         if (
             not isinstance(choices, list)
             or len(choices) != len(QuestionChoice)
             or any(
-                not isinstance(choice, str) or not choice.strip() for choice in choices
+                not isinstance(choice, str) or not choice.strip() or len(choice) > 500
+                for choice in choices
             )
             or len({choice.strip() for choice in choices}) != len(QuestionChoice)
         ):
@@ -1024,82 +806,14 @@ Return a JSON response:
         question_options["correct_answer"] = QuestionChoice(
             question_options["correct_answer"]
         )
+        explanation = question_options.get("explanation")
+        if (
+            not isinstance(explanation, str)
+            or not explanation.strip()
+            or len(explanation) > 2000
+        ):
+            raise ValueError("A quiz requires an explanation.")
         return question_options
-
-    @weave.op
-    async def determine_concepts_to_review(
-        self,
-        question_data: QuestionData,
-        question_options: QuestionOptions,
-        user_answer: str,
-        is_correct: bool,
-        feedback: str,
-    ) -> list[Concept]:
-        """Analyzes student response to determine which concepts need additional review"""
-        prompt = """Analyze the student's response to determine which concepts need additional review.
-
-Question Context:
-Question: {question}
-Answer Choices:
-{choices}
-Correct Answer: {correct_answer}
-Student's Answer: {student_answer}
-Is Correct: {is_correct}
-Evaluation Feedback: {feedback}
-Current JLPT Level: {difficulty}
-Current Learning Goal: {goal}
-
-Available Concepts:
-{all_concepts}
-
-Consider:
-1. Specific errors in the student's response
-2. Concepts directly related to those errors
-3. Prerequisite concepts that might need strengthening
-4. Current difficulty level expectations
-5. Overall learning progression
-
-Return a JSON response:
-{{
-    "concepts_to_review": ["CONCEPT_ENUM1", "CONCEPT_ENUM2"],
-    "reasoning": "Detailed explanation of why these concepts need review based on the student's response"
-}}"""
-
-        # Format choices as a numbered list
-        choices_text = "\n".join(
-            [
-                f"{chr(65 + i)}. {choice}"
-                for i, choice in enumerate(question_options["choices"])
-            ]
-        )
-
-        answer = question_options["correct_answer"]
-        answer_text = question_options["choices"][list(QuestionChoice).index(answer)]
-
-        # Format all available concepts as a list
-        concepts_text = "\n".join([f"- {c.name}: {c.value}" for c in Concept])
-
-        response = await self.model.generate_content_async(
-            prompt.format(
-                question=question_data["question"],
-                choices=choices_text,
-                correct_answer=f"{answer}: {answer_text}",
-                student_answer=user_answer,
-                is_correct=is_correct,
-                feedback=feedback,
-                difficulty=self.current_difficulty.value,
-                goal=self.current_goal,
-                all_concepts=concepts_text,
-            ),
-            generation_config=genai.GenerationConfig(
-                response_mime_type="application/json",
-                response_schema=ConceptReviewResponse,
-            ),
-        )
-        response_text = response.candidates[0].content.parts[0].text
-        result: ConceptReviewResponse = json.loads(response_text)
-
-        return [Concept(c) for c in result["concepts_to_review"]]
 
 
 @asynccontextmanager
@@ -1110,7 +824,7 @@ async def online_quiz(directory, api_key, *, cancelled, cleaning):
     # Only the underlying file service accepts read and deletion deadlines.
     async with prepared_media(
         genai.upload_file,
-        get_default_file_client(),
+        import_module("google.generativeai.client").get_default_file_client(),
         directory,
         cancelled=cancelled,
         cleaning=cleaning,
