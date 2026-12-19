@@ -1,5 +1,6 @@
 import os
 
+from PyQt5 import QtWidgets
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
@@ -12,6 +13,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
+from src.remote_media import MediaCancelled
 from src.session import dispatch_quiz
 
 
@@ -154,30 +156,41 @@ def show_feedback(is_correct, feedback):
 
 
 async def run_quiz_agent(directory):
-    import weave
+    """Import the optional model client only after the user approves the quiz."""
+    from src.quiz_agent import online_quiz
 
-    from src.quiz_agent import QuizAgent, QuizContext
-
-    weave.init("quiz-agent-test")
-    api_key = os.getenv("GOOGLE_API_KEY")
-    quiz_agent = QuizAgent(api_key)
-
-    # Prepare available media
-    frame, video = quiz_agent.prepare_media(
-        image_path=os.path.join(directory, "temp_frame.png"),
-        video_path=os.path.join(directory, "video_segment.mp4"),
+    progress = QtWidgets.QProgressDialog(
+        "Preparing quiz media. Cancelling cannot undo an upload.", "Cancel", 0, 0
     )
+    progress.setWindowModality(Qt.ApplicationModal)
+    progress.show()
 
-    context = QuizContext.from_files(
-        jp_path=os.path.join(directory, "jp_segment.srt"),
-        en_path=os.path.join(directory, "en_segment.srt"),
-        frame=frame,
-        video=video,
-    )
+    def cancelled():
+        # asyncio.run owns this thread until the next modal quiz dialog.
+        QtWidgets.QApplication.processEvents()
+        return progress.wasCanceled()
 
-    quiz_session = quiz_agent.run_quiz_session(context)
-    if not await dispatch_quiz(quiz_session, ask_question, show_feedback):
+    def cleaning():
+        if progress.labelText() != "Finishing media cleanup…":
+            progress.setCancelButton(None)
+            progress.setLabelText("Finishing media cleanup…")
+            progress.show()
+        QtWidgets.QApplication.processEvents()
+
+    try:
+        async with online_quiz(
+            directory,
+            os.getenv("GOOGLE_API_KEY"),
+            cancelled=cancelled,
+            cleaning=cleaning,
+        ) as (quiz_agent, quiz_session):
+            progress.close()
+            if not await dispatch_quiz(quiz_session, ask_question, show_feedback):
+                return
+    except MediaCancelled:
         return
+    finally:
+        progress.close()
 
     score_dialog, layout = create_styled_dialog("Quiz Complete")
     score_label = QLabel(

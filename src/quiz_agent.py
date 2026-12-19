@@ -1,13 +1,17 @@
 import enum
 import json
 import re
-import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
+from pathlib import Path
 
-import google.generativeai as genai
 import weave
+from google import generativeai as genai
+from google.generativeai.client import get_default_file_client
 from typing_extensions import TypedDict
+
+from src.remote_media import prepared_media
 
 
 @dataclass
@@ -63,7 +67,15 @@ class QuizContext:
 
 
 # Define enums for structured choices
-class QuestionType(enum.Enum):
+class ModelLabel(enum.StrEnum):
+    """The prompts show enum names while the provider schema emits their values."""
+
+    @classmethod
+    def _missing_(cls, value):
+        return cls.__members__.get(value) if isinstance(value, str) else None
+
+
+class QuestionType(ModelLabel):
     # Reading (文字・語彙・文法)
     KANJI_READING = "KANJI_READING"  # Kanji reading questions
     VOCABULARY = "VOCABULARY"  # Vocabulary usage and meaning
@@ -93,7 +105,7 @@ class QuestionType(enum.Enum):
     )
 
 
-class Difficulty(enum.Enum):
+class Difficulty(ModelLabel):
     # N5 (Beginner)
     N5_BASIC = "N5-1"  # Complete beginner
     N5_INTERMEDIATE = "N5-2"  # Early beginner
@@ -120,7 +132,7 @@ class Difficulty(enum.Enum):
     N1_ADVANCED = "N1-3"  # Confident advanced/Native-like
 
 
-class Concept(enum.Enum):
+class Concept(ModelLabel):
     # Core Language Elements
     KANA = "Hiragana and Katakana Usage"
     BASIC_KANJI = "Basic Kanji (JLPT N5-N4)"
@@ -160,7 +172,7 @@ class QuestionTypeResponse(TypedDict):
     reasoning: str
 
 
-class QuestionChoice(enum.Enum):
+class QuestionChoice(ModelLabel):
     A = "A"
     B = "B"
     C = "C"
@@ -202,7 +214,7 @@ class QuizMemory:
     concepts_to_review: list[Concept]
 
 
-class AgentAction(enum.Enum):
+class AgentAction(ModelLabel):
     """Available actions for the quiz agent"""
 
     ASK_QUESTION = "ask_question"
@@ -289,36 +301,6 @@ class QuizAgent(weave.Model):
         )
 
     @weave.op
-    def prepare_media(
-        self, image_path: str | None = None, video_path: str | None = None
-    ) -> tuple[genai.types.File | None, genai.types.File | None]:
-        """Prepare media files for Gemini API"""
-        frame = None
-        video = None
-
-        if image_path:
-            frame = genai.upload_file(image_path)
-            # Wait for frame processing to complete
-            while frame.state.name == "PROCESSING":
-                time.sleep(1)  # Check every 1 second
-                frame = genai.get_file(frame.name)
-
-            if frame.state.name == "FAILED":
-                raise ValueError(f"Frame processing failed: {image_path}")
-
-        if video_path:
-            video = genai.upload_file(video_path)
-            # Wait for video processing to complete
-            while video.state.name == "PROCESSING":
-                time.sleep(1)  # Check every 1 second
-                video = genai.get_file(video.name)
-
-            if video.state.name == "FAILED":
-                raise ValueError(f"Video processing failed: {video_path}")
-
-        return frame, video
-
-    @weave.op
     async def determine_question_type(self, context: QuizContext) -> QuestionType:
         """Determines best question type based on available media and learning history"""
         prompt = """Given the following Japanese language learning context and history, determine the most effective question type and concepts to focus on.
@@ -391,7 +373,7 @@ Return a JSON response:
         )
         response_text = response.candidates[0].content.parts[0].text
         response_data: QuestionTypeResponse = json.loads(response_text)
-        return response_data["question_type"]
+        return QuestionType(response_data["question_type"])
 
     def _format_learning_history(self) -> str:
         """Formats the learning history for prompt inclusion"""
@@ -420,7 +402,7 @@ Return a JSON response:
 
     @weave.op
     async def determine_concepts(
-        self, context: QuizContext, question_type: str
+        self, context: QuizContext, question_type: QuestionType
     ) -> list[Concept]:
         """Determines appropriate concepts to test based on question type and learning history"""
         prompt = """Given the following Japanese language learning context and question type, determine the most appropriate concepts to focus on.
@@ -491,13 +473,14 @@ Return a JSON response with 2-3 related concepts:
 
         # Default to basic concepts if none provided or invalid
         default_concepts = [Concept.KANA, Concept.ESSENTIAL_VOCAB, Concept.PARTICLES]
-        concepts = response_data.get("concepts", default_concepts)
-
-        return concepts
+        try:
+            return [Concept(c) for c in response_data["concepts"]] or default_concepts
+        except (KeyError, TypeError, ValueError):
+            return default_concepts
 
     @weave.op
     async def generate_question(
-        self, context: QuizContext, question_type: QuestionType, concepts: list[str]
+        self, context: QuizContext, question_type: QuestionType, concepts: list[Concept]
     ) -> QuestionData:
         """Generates question using all available media and learning history"""
         prompt = """Generate a short focused Japanese language question based on the following context and history.
@@ -537,7 +520,7 @@ Return a JSON response:
                 en_text=context.en_text,
                 jp_text=context.jp_text,
                 q_type=question_type,
-                concepts=concepts,
+                concepts=", ".join(concepts),
                 difficulty=self.current_difficulty.value,
                 media_types=", ".join(media_types) if media_types else "Text Only",
                 learning_history=history_text,
@@ -566,7 +549,7 @@ Return a JSON response:
         question_data: QuestionData,
         question_options: QuestionOptions,
         question_type: QuestionType,
-        concepts: list[str],
+        concepts: list[Concept],
         context: QuizContext,
     ) -> tuple[bool, str]:
         """Evaluate user's answer and provide feedback"""
@@ -603,7 +586,7 @@ Return a JSON response:
                 student=user_answer,
                 difficulty=self.current_difficulty.value,
                 goal=self.current_goal,
-                concepts=concepts,
+                concepts=", ".join(concepts),
             )
         ]
 
@@ -641,7 +624,7 @@ Return a JSON response:
 
         # Store the interaction in memory
         memory_entry = QuizMemory(
-            timestamp=datetime.now(),
+            timestamp=datetime.now(UTC),
             question_type=question_type,
             question_data=question_data,
             question_options=question_options,
@@ -692,7 +675,7 @@ Return a JSON response:
         )
 
         # Identify challenging concepts
-        concept_counts = {}
+        concept_counts: dict[Concept, int] = {}
         for mem in self.memory:
             if not mem.is_correct:
                 for concept in mem.concepts_to_review:
@@ -904,15 +887,11 @@ Return a JSON response:
 
         # Update the agent's current difficulty
         try:
-            new_difficulty = Difficulty[
-                result["new_difficulty"]
-            ]  # Convert string to enum
-            object.__setattr__(self, "current_difficulty", new_difficulty)
-            print(f"New difficulty set to: {new_difficulty}")
-            return new_difficulty
-        except KeyError:
-            # Fallback to current difficulty if invalid enum value received
+            new_difficulty = Difficulty(result["new_difficulty"])
+        except (KeyError, ValueError):
             return self.current_difficulty
+        self.current_difficulty = new_difficulty
+        return new_difficulty
 
     @weave.op
     async def _adjust_goal(self) -> str:
@@ -976,7 +955,7 @@ Return a JSON response:
         context: QuizContext,
         question: str,
         question_type: QuestionType,
-        concepts: list[str],
+        concepts: list[Concept],
     ) -> QuestionOptions:
         """Generates multiple choice options and correct answer for a given question"""
         prompt = """Generate multiple choice options for the following Japanese language question.
@@ -1012,7 +991,7 @@ Return a JSON response:
             prompt.format(
                 question=question,
                 q_type=question_type,
-                concepts=concepts,
+                concepts=", ".join(concepts),
                 en_text=context.en_text,
                 jp_text=context.jp_text,
                 media_types=", ".join(media_types) if media_types else "Text Only",
@@ -1032,6 +1011,19 @@ Return a JSON response:
         )
         response_text = response.candidates[0].content.parts[0].text
         question_options: QuestionOptions = json.loads(response_text)
+        choices = question_options["choices"]
+        if (
+            not isinstance(choices, list)
+            or len(choices) != len(QuestionChoice)
+            or any(
+                not isinstance(choice, str) or not choice.strip() for choice in choices
+            )
+            or len({choice.strip() for choice in choices}) != len(QuestionChoice)
+        ):
+            raise ValueError("Expected four distinct answer choices.")
+        question_options["correct_answer"] = QuestionChoice(
+            question_options["correct_answer"]
+        )
         return question_options
 
     @weave.op
@@ -1081,6 +1073,9 @@ Return a JSON response:
             ]
         )
 
+        answer = question_options["correct_answer"]
+        answer_text = question_options["choices"][list(QuestionChoice).index(answer)]
+
         # Format all available concepts as a list
         concepts_text = "\n".join([f"- {c.name}: {c.value}" for c in Concept])
 
@@ -1088,7 +1083,7 @@ Return a JSON response:
             prompt.format(
                 question=question_data["question"],
                 choices=choices_text,
-                correct_answer=f"{question_options['correct_answer']}: {question_options['choices'][ord(question_options['correct_answer']) - 65]}",
+                correct_answer=f"{answer}: {answer_text}",
                 student_answer=user_answer,
                 is_correct=is_correct,
                 feedback=feedback,
@@ -1104,4 +1099,26 @@ Return a JSON response:
         response_text = response.candidates[0].content.parts[0].text
         result: ConceptReviewResponse = json.loads(response_text)
 
-        return result["concepts_to_review"]
+        return [Concept(c) for c in result["concepts_to_review"]]
+
+
+@asynccontextmanager
+async def online_quiz(directory, api_key, *, cancelled, cleaning):
+    """Open the opted-in provider session for exactly the lifetime of the quiz."""
+    weave.init("quiz-agent-test")
+    agent = QuizAgent(api_key)
+    # Only the underlying file service accepts read and deletion deadlines.
+    async with prepared_media(
+        genai.upload_file,
+        get_default_file_client(),
+        directory,
+        cancelled=cancelled,
+        cleaning=cleaning,
+    ) as (frame, video):
+        context = QuizContext.from_files(
+            jp_path=str(Path(directory) / "jp_segment.srt"),
+            en_path=str(Path(directory) / "en_segment.srt"),
+            frame=genai.types.File(frame),
+            video=genai.types.File(video),
+        )
+        yield agent, agent.run_quiz_session(context)
