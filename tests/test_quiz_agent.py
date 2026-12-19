@@ -33,6 +33,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"QUIZUMI_MODEL": "fixture"}))
         self.generate = AsyncMock()
         self.files = Mock()
         client = SimpleNamespace(get_default_file_client=lambda: self.files)
@@ -53,7 +54,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                     "google": SimpleNamespace(generativeai=self.provider),
                     "google.generativeai": self.provider,
                     "google.generativeai.client": client,
-                    "weave": SimpleNamespace(Model=object, op=lambda f: f, init=Mock()),
+                    "weave": SimpleNamespace(
+                        Model=SimpleNamespace, op=lambda f: f, init=Mock()
+                    ),
                 },
             )
         )
@@ -83,11 +86,12 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             response(question_type="GRAMMAR"),
             response(concepts=["PARTICLES", self.api.Concept.KANA.value]),
             response(question="Which particle marks the location?"),
-            response(choices=["を", "で", "の", "が"], correct_answer="B"),
-            response(is_correct=False, reasoning="Place of action"),
-            response(concepts_to_review=["PARTICLES"]),
+            response(
+                choices=["を", "で", "の", "が"],
+                correct_answer="B",
+                explanation="Place of action",
+            ),
             response(action="conclude_session"),
-            response(continue_quiz=False),
         ]
         session = self.agent.run_quiz_session(self.context)
         action, options, kind = await anext(session)
@@ -95,14 +99,56 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(kind, self.api.QuestionType.GRAMMAR)
         self.assertIs(options["correct_answer"], self.api.QuestionChoice.B)
         self.assertEqual(
-            await session.asend("A"), ("show_feedback", False, "Place of action")
+            await session.asend("A"),
+            ("show_feedback", False, "B · で. Place of action"),
         )
-        self.assertIn("Correct Answer: B: で", self.generate.call_args.args[0])
+        self.assertEqual(self.generate.await_count, 5)
+        self.assertEqual(self.agent.current_score, 0)
+        self.assertEqual(self.agent.questions_asked, 1)
         self.assertEqual(await anext(session), ("conclude_session", None))
+        self.assertEqual(self.generate.await_count, 6)
+        self.assertTrue(self.agent.memory[-1].concepts_to_review)
         history = self.agent._format_learning_history()
         self.assertIn(self.api.Concept.PARTICLES.value, history)
         self.assertIn(self.api.Concept.KANA.value, history)
         self.assertNotIn("Concept.", history)
+        await session.aclose()
+
+    async def test_score_and_feedback_use_only_the_original_answer_key(self):
+        options = {
+            "choices": ["を", "で", "の", "が"],
+            "correct_answer": self.api.QuestionChoice.B,
+            "explanation": "Location",
+        }
+        grade = self.agent.evaluate_answer
+        self.assertEqual(
+            grade(
+                "B",
+                {"question": "Which?"},
+                options,
+                self.api.QuestionType.GRAMMAR,
+                [self.api.Concept.PARTICLES],
+            ),
+            (True, "B · で. Location"),
+        )
+        self.assertEqual(self.agent.current_score, 1)
+        self.assertEqual(self.agent.memory[0].concepts_to_review, [])
+        self.generate.assert_not_awaited()
+
+    async def test_invalid_response_size_and_shape_cannot_start_session(self):
+        self.generate.side_effect = [
+            response(action="x" * 17_000),
+            response(action="conclude_session"),
+        ]
+        with self.assertRaises(ValueError):
+            await anext(self.agent.run_quiz_session(self.context))
+        self.assertEqual(
+            self.generate.call_args.kwargs["request_options"],
+            {"timeout": 40, "retry": None},
+        )
+        session = self.agent.run_quiz_session(self.context)
+        self.assertEqual(await anext(session), ("conclude_session", None))
+        self.assertEqual(self.generate.await_count, 2)
         await session.aclose()
 
     async def test_invalid_concepts_fall_back_and_invalid_answers_are_rejected(self):

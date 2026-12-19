@@ -1,3 +1,5 @@
+"""Qt dialogs for the optional, user-approved quiz."""
+
 import os
 
 from PyQt5 import QtWidgets
@@ -18,6 +20,8 @@ from src.session import dispatch_quiz
 
 
 class QuizDialog(QDialog):
+    """Offer exactly one choice before a response can be submitted."""
+
     def __init__(self, question_data, question_type, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Quiz Question")
@@ -97,11 +101,13 @@ class QuizDialog(QDialog):
         self.setLayout(layout)
 
     def get_answer(self):
+        """Return the selected letter or None before the first selection."""
         selected_id = self.button_group.checkedId()
         return self.answers[selected_id] if selected_id >= 0 else None
 
 
-def create_styled_dialog(title, is_feedback=False):
+def create_styled_dialog(title):
+    """Share the same modal layout between feedback and final scores."""
     dialog = QDialog()
     dialog.setWindowTitle(title)
     dialog.setMinimumWidth(400)
@@ -114,6 +120,7 @@ def create_styled_dialog(title, is_feedback=False):
 
 
 def ask_question(question_data, question_type):
+    """Return None on dismissal to cancel this quiz."""
     dialog = QuizDialog(question_data, question_type)
     if dialog.exec_() != QDialog.Accepted:
         return None
@@ -121,7 +128,8 @@ def ask_question(question_data, question_type):
 
 
 def show_feedback(is_correct, feedback):
-    feedback_dialog, layout = create_styled_dialog("Quiz Feedback", True)
+    """Render the original answer explanation as plain text."""
+    feedback_dialog, layout = create_styled_dialog("Quiz Feedback")
 
     result_label = QLabel("✓ Correct!" if is_correct else "✗ Incorrect!")
     result_label.setFont(QFont("Arial", 14, QFont.Bold))
@@ -157,7 +165,7 @@ def show_feedback(is_correct, feedback):
 
 async def run_quiz_agent(directory):
     """Import the optional model client only after the user approves the quiz."""
-    from src.quiz_agent import online_quiz
+    from src.quiz_agent import online_quiz  # pylint: disable=import-outside-toplevel
 
     progress = QtWidgets.QProgressDialog(
         "Preparing quiz media. Cancelling cannot undo an upload.", "Cancel", 0, 0
