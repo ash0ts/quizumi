@@ -27,7 +27,9 @@ Install VLC and FFmpeg. Run `uv sync --frozen` and `uv run quizumi.py`. Select y
 
 Playback needs no agent credentials. For optional online quizzes configure `GOOGLE_API_KEY` and `WANDB_API_KEY` locally. Only approve a quiz for material you can share. Approving sends up to the last 12 seconds of video and audio, one frame and the matching subtitles for analysis and enables tracing. Captures use a fresh temporary directory for each quiz.
 
-Run `uv run --frozen python -m unittest discover -s tests` to exercise real offscreen Qt dialogs, generated FFmpeg fixtures, both subtitle parsers, declined consent, failure cleanup and the quiz session. These tests use a stand-in for the VLC control interface and never contact a provider. FFmpeg must include libx264. The real media player requires a local VLC installation.
+You can cancel while media is being prepared. Each file gets up to 60 seconds of processing checks after upload. An upload already in progress may finish before cancellation takes effect. After a quiz ends, fails or is cancelled, Quizumi requests deletion of every upload the provider acknowledged. If the service never returns a file reference, Quizumi cannot request its deletion. A deletion request cannot guarantee erasure or remove traces.
+
+Run `uv run --frozen python -m unittest discover -s tests` to exercise real offscreen Qt dialogs, generated FFmpeg fixtures, both subtitle parsers, declined consent, processing timeouts, partial upload cleanup, cancellation and the quiz session. These tests use a stand-in for the VLC control interface and never contact a provider. FFmpeg must include libx264. The real media player requires a local VLC installation.
 
 The exported text exercise is the public sharing surface. Keep the desktop player, original clips and traced sessions private. Removing old files from the current Git index does not erase prior commits.
 
