@@ -1,13 +1,13 @@
-import google.generativeai as genai
-from dataclasses import dataclass, field
-from typing import List, Dict, Tuple, Optional
-import json
-from typing_extensions import TypedDict
 import enum
-from datetime import datetime
+import json
 import re
 import time
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import google.generativeai as genai
 import weave
+from typing_extensions import TypedDict
 
 
 @dataclass
@@ -16,16 +16,16 @@ class QuizContext:
 
     en_text: str
     jp_text: str
-    frame: Optional[genai.types.File] = None
-    video: Optional[genai.types.File] = None
+    frame: genai.types.File | None = None
+    video: genai.types.File | None = None
 
     @classmethod
     def from_files(
         cls,
         jp_path: str,
         en_path: str,
-        frame: Optional[genai.types.File] = None,
-        video: Optional[genai.types.File] = None,
+        frame: genai.types.File | None = None,
+        video: genai.types.File | None = None,
     ) -> "QuizContext":
         """Create QuizContext from file paths, supporting both .txt and .srt formats"""
         jp_text = cls._load_text_file(jp_path)
@@ -221,14 +221,14 @@ class ActionResponse(TypedDict):
 class ConceptSelectionResponse(TypedDict):
     """Response type for concept selection"""
 
-    concepts: List[Concept]
+    concepts: list[Concept]
     reasoning: str
 
 
 class ConceptReviewResponse(TypedDict):
     """Response type for concept review determination"""
 
-    concepts_to_review: List[Concept]
+    concepts_to_review: list[Concept]
     reasoning: str
 
 
@@ -245,9 +245,10 @@ class DifficultyAdjustmentResponse(TypedDict):
     new_difficulty: Difficulty
     reasoning: str
 
-#TODO: Add long term memory that can be exported and imported to remember previous sessions
-#TODO: Add chat history and use memory to prevent repeat questions
-#TODO: Improve tool prompts so it is used effectively
+
+# TODO: Add long term memory that can be exported and imported to remember previous sessions
+# TODO: Add chat history and use memory to prevent repeat questions
+# TODO: Improve tool prompts so it is used effectively
 class QuizAgent(weave.Model):
     model: genai.GenerativeModel = None
     current_score: int = 0
@@ -255,7 +256,7 @@ class QuizAgent(weave.Model):
     memory: list[QuizMemory] = field(default_factory=list)
     current_goal: str = "Assess initial student level"
     current_difficulty: Difficulty = field(default=Difficulty.N5_BASIC)
-    available_actions: Dict[AgentAction, str] = field(
+    available_actions: dict[AgentAction, str] = field(
         default_factory=lambda: {
             AgentAction.ASK_QUESTION: "generate_question",
             AgentAction.ADJUST_DIFFICULTY: "modify_difficulty",
@@ -289,8 +290,8 @@ class QuizAgent(weave.Model):
 
     @weave.op
     def prepare_media(
-        self, image_path: Optional[str] = None, video_path: Optional[str] = None
-    ) -> Tuple[Optional[genai.types.File], Optional[genai.types.File]]:
+        self, image_path: str | None = None, video_path: str | None = None
+    ) -> tuple[genai.types.File | None, genai.types.File | None]:
         """Prepare media files for Gemini API"""
         frame = None
         video = None
@@ -411,8 +412,8 @@ Return a JSON response:
 - Correct Answer: {mem.question_options["correct_answer"]}
 - Student Answer: {mem.user_answer}
 - Student Correct: {mem.is_correct}
-- Concepts Covered: {', '.join(mem.concepts_covered)}
-- Concepts Needing Review: {', '.join(mem.concepts_to_review)}
+- Concepts Covered: {", ".join(mem.concepts_covered)}
+- Concepts Needing Review: {", ".join(mem.concepts_to_review)}
 - Feedback: {mem.feedback[:100]}...""")  # Truncate feedback for brevity
 
         return "\n\n".join(history)
@@ -420,7 +421,7 @@ Return a JSON response:
     @weave.op
     async def determine_concepts(
         self, context: QuizContext, question_type: str
-    ) -> List[Concept]:
+    ) -> list[Concept]:
         """Determines appropriate concepts to test based on question type and learning history"""
         prompt = """Given the following Japanese language learning context and question type, determine the most appropriate concepts to focus on.
 
@@ -567,7 +568,7 @@ Return a JSON response:
         question_type: QuestionType,
         concepts: list[str],
         context: QuizContext,
-    ) -> Tuple[bool, str]:
+    ) -> tuple[bool, str]:
         """Evaluate user's answer and provide feedback"""
         prompt = """Provide detailed feedback on the student's Japanese language quiz response.
 
@@ -687,7 +688,7 @@ Return a JSON response:
         # Calculate recent performance and challenging concepts
         recent_correct = sum(1 for m in self.memory[-5:] if m.is_correct)
         recent_performance = (
-            f"{recent_correct}/min(5, len(self.memory)) recent questions correct"
+            f"{recent_correct}/{min(5, len(self.memory))} recent questions correct"
         )
 
         # Identify challenging concepts
@@ -718,7 +719,7 @@ Return a JSON response:
         result: ContinueResponse = json.loads(response_text)
         return result["continue_quiz"]
 
-    @weave.op
+    # Keep asend()/aclose() on the native generator. Individual agent operations remain traced.
     async def run_quiz_session(self, context: QuizContext):
         """Main agent loop - observe, think, act"""
         while True:
@@ -1041,7 +1042,7 @@ Return a JSON response:
         user_answer: str,
         is_correct: bool,
         feedback: str,
-    ) -> List[Concept]:
+    ) -> list[Concept]:
         """Analyzes student response to determine which concepts need additional review"""
         prompt = """Analyze the student's response to determine which concepts need additional review.
 

@@ -17,45 +17,19 @@ Quizumi is an intelligent Japanese learning video player that combines video pla
   - Comprehensive feedback and explanations
   - Progress tracking and concept mastery analysis
 
-## Installation
+## Text-only sample
 
-1. Clone the repository
+The combined Quizumi and Nihongo Partner sample lives in Nihongo Partner so it can use its actual grading engine. Run `pnpm build:sample` there and open `out/japanese/index.html`. Switch the original dialogue between Japanese, English and off. The sample is silent and has no media, uploads, account or telemetry.
 
-2. Install dependencies:
-```bash
-pip install -r requirements.txt
-```
+## Local player
 
-3. Set up environment variables:
-```bash
-export GOOGLE_API_KEY="your_gemini_api_key"
-export WANDB_API_KEY="your_wandb_api_key"
-```
+Install VLC and FFmpeg. Run `uv sync --frozen` and `uv run quizumi.py`. Select your video, Japanese subtitles and English subtitles in that order. Cancelling any picker exits.
 
-## Usage
+Playback needs no agent credentials. For optional online quizzes configure `GOOGLE_API_KEY` and `WANDB_API_KEY` locally. Only approve a quiz for material you can share. Approving sends up to the last 12 seconds of video and audio, one frame and the matching subtitles for analysis and enables tracing. Captures use a fresh temporary directory for each quiz.
 
-1. Place your video and subtitle files in the example directory:
-```
-example/
-  ├── your_video.mp4
-  ├── your_video_jp.srt  # Japanese subtitles
-  └── your_video_en.ass  # English subtitles
-```
+Run `uv run --frozen python -m unittest discover -s tests` to exercise real offscreen Qt dialogs, generated FFmpeg fixtures, both subtitle parsers, declined consent, failure cleanup and the quiz session. These tests use a stand-in for the VLC control interface and never contact a provider. FFmpeg must include libx264. The real media player requires a local VLC installation.
 
-2. Update the video and subtitle paths in `quizumi.py`:
-```python
-player = CustomVideoPlayer(
-    video_path="./example/your_video.mp4",
-    jp_sub_path="./example/your_video_jp.srt",
-    en_sub_path="./example/your_video_en.ass",
-    app=app,
-)
-```
-
-3. Run the application:
-```bash
-python quizumi.py
-```
+The exported text exercise is the public sharing surface. Keep the desktop player, original clips and traced sessions private. Removing old files from the current Git index does not erase prior commits.
 
 ## Controls
 
@@ -69,7 +43,7 @@ python quizumi.py
 ## How It Works
 
 1. **Video Processing**
-   - The player captures frames and segments video in real-time
+   - The player captures media for a confirmed online quiz
    - Subtitles are synchronized and extracted for the current segment
    - Media is processed for AI analysis
 
@@ -85,7 +59,7 @@ python quizumi.py
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.11+
 - VLC Media Player
 - FFmpeg
 - Google Gemini API key

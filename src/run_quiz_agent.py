@@ -1,21 +1,18 @@
-from src.quiz_agent import QuizAgent, QuizContext
-from set_env import set_env
 import os
-import weave
-from PyQt5.QtWidgets import (
-    QDialog,
-    QVBoxLayout,
-    QLabel,
-    QRadioButton,
-    QPushButton,
-    QButtonGroup,
-    QFrame,
-)
+
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
+from PyQt5.QtWidgets import (
+    QButtonGroup,
+    QDialog,
+    QFrame,
+    QLabel,
+    QPushButton,
+    QRadioButton,
+    QVBoxLayout,
+)
 
-set_env("GOOGLE_API_KEY")
-set_env("WANDB_API_KEY")
+from src.session import dispatch_quiz
 
 
 class QuizDialog(QDialog):
@@ -35,6 +32,7 @@ class QuizDialog(QDialog):
         type_label.setStyleSheet("color: #666;")
 
         question_label = QLabel(question_data["question"])
+        question_label.setTextFormat(Qt.PlainText)
         question_label.setFont(QFont("Arial", 12))
         question_label.setWordWrap(True)
 
@@ -50,7 +48,7 @@ class QuizDialog(QDialog):
         self.answers = []
 
         for i, choice in enumerate(question_data["choices"]):
-            radio = QRadioButton(f"{chr(65+i)}. {choice}")
+            radio = QRadioButton(f"{chr(65 + i)}. {choice}")
             radio.setFont(QFont("Arial", 11))
             radio.setStyleSheet("""
                 QRadioButton {
@@ -89,6 +87,8 @@ class QuizDialog(QDialog):
                 background-color: #1976D2;
             }
         """)
+        submit_btn.setEnabled(False)
+        self.button_group.buttonClicked.connect(lambda _: submit_btn.setEnabled(True))
         submit_btn.clicked.connect(self.accept)
         layout.addWidget(submit_btn)
 
@@ -111,89 +111,73 @@ def create_styled_dialog(title, is_feedback=False):
     return dialog, layout
 
 
-@weave.op
-async def run_quiz_agent():
+def ask_question(question_data, question_type):
+    dialog = QuizDialog(question_data, question_type)
+    if dialog.exec_() != QDialog.Accepted:
+        return None
+    return dialog.get_answer() or ""
+
+
+def show_feedback(is_correct, feedback):
+    feedback_dialog, layout = create_styled_dialog("Quiz Feedback", True)
+
+    result_label = QLabel("✓ Correct!" if is_correct else "✗ Incorrect!")
+    result_label.setFont(QFont("Arial", 14, QFont.Bold))
+    result_label.setStyleSheet(f"color: {'#4CAF50' if is_correct else '#F44336'};")
+
+    feedback_label = QLabel(f"Feedback: {feedback}")
+    feedback_label.setTextFormat(Qt.PlainText)
+    feedback_label.setFont(QFont("Arial", 11))
+    feedback_label.setWordWrap(True)
+
+    ok_btn = QPushButton("OK")
+    ok_btn.setFont(QFont("Arial", 11))
+    ok_btn.setStyleSheet("""
+        QPushButton {
+            background-color: #2196F3;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 4px;
+        }
+        QPushButton:hover {
+            background-color: #1976D2;
+        }
+    """)
+    ok_btn.clicked.connect(feedback_dialog.accept)
+
+    layout.addWidget(result_label)
+    layout.addWidget(feedback_label)
+    layout.addWidget(ok_btn)
+    feedback_dialog.setLayout(layout)
+    feedback_dialog.exec_()
+
+
+async def run_quiz_agent(directory):
+    import weave
+
+    from src.quiz_agent import QuizAgent, QuizContext
+
     weave.init("quiz-agent-test")
     api_key = os.getenv("GOOGLE_API_KEY")
     quiz_agent = QuizAgent(api_key)
 
     # Prepare available media
     frame, video = quiz_agent.prepare_media(
-        image_path="./current_segment/temp_frame.png",
-        video_path="./current_segment/video_segment.mp4",
+        image_path=os.path.join(directory, "temp_frame.png"),
+        video_path=os.path.join(directory, "video_segment.mp4"),
     )
 
     context = QuizContext.from_files(
-        jp_path="./current_segment/jp_segment.srt",
-        en_path="./current_segment/en_segment.srt",
+        jp_path=os.path.join(directory, "jp_segment.srt"),
+        en_path=os.path.join(directory, "en_segment.srt"),
         frame=frame,
         video=video,
     )
 
     quiz_session = quiz_agent.run_quiz_session(context)
-    ctr = 0
-    try:
-        while True:
-            action = await quiz_session.__anext__()
-            action_type = action[0]
-
-            if action_type == "wait_for_answer":
-                _, question_data, question_type = action
-
-                # Create and show dialog
-                dialog = QuizDialog(question_data, question_type)
-                if dialog.exec_() == QDialog.Accepted:
-                    user_answer = dialog.get_answer()
-                    if user_answer:
-                        await quiz_session.asend(user_answer)
-                    else:
-                        print("No answer selected!")
-
-            elif action_type == "show_feedback":
-                _, is_correct, feedback = action
-                feedback_dialog, layout = create_styled_dialog("Quiz Feedback", True)
-
-                result_label = QLabel("✓ Correct!" if is_correct else "✗ Incorrect!")
-                result_label.setFont(QFont("Arial", 14, QFont.Bold))
-                result_label.setStyleSheet(
-                    f"color: {'#4CAF50' if is_correct else '#F44336'};"
-                )
-
-                feedback_label = QLabel(f"Feedback: {feedback}")
-                feedback_label.setFont(QFont("Arial", 11))
-                feedback_label.setWordWrap(True)
-
-                ok_btn = QPushButton("OK")
-                ok_btn.setFont(QFont("Arial", 11))
-                ok_btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #2196F3;
-                        color: white;
-                        border: none;
-                        padding: 8px 16px;
-                        border-radius: 4px;
-                    }
-                    QPushButton:hover {
-                        background-color: #1976D2;
-                    }
-                """)
-                ok_btn.clicked.connect(feedback_dialog.accept)
-
-                layout.addWidget(result_label)
-                layout.addWidget(feedback_label)
-                layout.addWidget(ok_btn)
-                feedback_dialog.setLayout(layout)
-                feedback_dialog.exec_()
-
-            elif action_type == "conclude_session":
-                break
-
-            ctr += 1
-            if ctr > 5:
-                break
-
-    except StopAsyncIteration:
-        pass
+    if not await dispatch_quiz(quiz_session, ask_question, show_feedback):
+        return
 
     score_dialog, layout = create_styled_dialog("Quiz Complete")
     score_label = QLabel(
@@ -221,12 +205,3 @@ async def run_quiz_agent():
     layout.addWidget(ok_btn)
     score_dialog.setLayout(layout)
     score_dialog.exec_()
-
-
-if __name__ == "__main__":
-    import asyncio
-    from PyQt5.QtWidgets import QApplication
-    import sys
-
-    app = QApplication(sys.argv)
-    asyncio.run(run_quiz_agent())
